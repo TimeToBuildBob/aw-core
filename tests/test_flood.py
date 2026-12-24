@@ -306,13 +306,7 @@ def test_flood_negative_duration_events_are_dropped():
     ]
 
     # A lone negative-duration event must not survive either.
-    assert (
-        flood(
-            [Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})],
-            pulsetime=5,
-        )
-        == []
-    )
+    assert flood([Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})], pulsetime=5) == []
 
 
 def test_flood_preserves_standalone_zero_duration_bridge():
@@ -453,27 +447,23 @@ def test_flood_nested_event_keeps_input_events_unmodified_and_ids():
     assert outer.timestamp == outer_ts
 
 
-def test_flood_sequential_disjoint_events_run_a_single_pass(monkeypatch):
-    # Touching, non-overlapping events leave an expired entry buried in the
-    # sweep heap; that must not count as an overlap and trigger a re-pass.
+def test_flood_without_nested_events_runs_a_single_pass(monkeypatch):
+    # Filling a gap can leave neighbours that overlap by less than a
+    # millisecond. That must not send every query down the slow path.
     import sys
 
     # aw_transform.flood is the function; the module lives in sys.modules.
     flood_module = sys.modules[flood.__module__]
 
-    calls = []
-    real = flood_module._flood_pass
+    def unexpected(events):
+        raise AssertionError("nothing is nested")
 
-    def counting(events, pulsetime):
-        calls.append(1)
-        return real(events, pulsetime)
-
-    monkeypatch.setattr(flood_module, "_flood_pass", counting)
+    monkeypatch.setattr(flood_module, "_split_around_nested", unexpected)
     events = [
-        Event(timestamp=now + i * 10 * td1s, duration=10, data={"a": i})
+        Event(timestamp=now + i * 10 * td1s, duration=8.999, data={"a": i})
         for i in range(4)
     ]
+    # A partial overlap has no tail to keep either.
+    events.append(Event(timestamp=now + 35 * td1s, duration=10, data={"b": 1}))
 
-    flood_module.flood(events)
-
-    assert len(calls) == 1
+    assert len(flood_module.flood(events)) == 5
