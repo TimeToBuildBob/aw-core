@@ -1461,3 +1461,194 @@ def test_merge_subwatcher_fields_does_not_mutate_inputs():
     # the no-overlap / empty-keys passthrough returns copies too
     passthrough = merge_subwatcher_fields(base, sub, [])
     assert passthrough[0] is not base[0] and passthrough[0].data is not base[0].data
+
+
+def _reference_merge_subwatcher_fields(base_events, subwatcher_events, keys, conflict):
+    """Simple brute-force reference matching the original pairwise specification."""
+    from copy import deepcopy
+    from timeslot import Timeslot
+
+    if not subwatcher_events or not keys:
+        return [
+            Event(
+                id=e.id, timestamp=e.timestamp, duration=e.duration, data=dict(e.data)
+            )
+            for e in base_events
+        ]
+
+    sub_sorted = sorted(subwatcher_events, key=lambda e: e.timestamp)
+    result = []
+    for base in base_events:
+        bp = Timeslot(base.timestamp, base.timestamp + base.duration)
+        base_is_instant = bp.duration == timedelta(0)
+        overlapping = []
+        boundaries = {bp.start, bp.end}
+        for sub in sub_sorted:
+            sp = Timeslot(sub.timestamp, sub.timestamp + sub.duration)
+            if sp.start >= bp.end and not base_is_instant:
+                break
+            if sp.end <= bp.start:
+                continue
+            ip = bp.intersection(sp)
+            if not ip:
+                continue
+            if base_is_instant:
+                overlapping.append((sub, sp))
+            elif ip.duration > timedelta(0):
+                overlapping.append((sub, sp))
+                boundaries.add(ip.start)
+                boundaries.add(ip.end)
+
+        if not overlapping:
+            result.append(
+                Event(
+                    id=base.id,
+                    timestamp=base.timestamp,
+                    duration=base.duration,
+                    data=dict(base.data),
+                )
+            )
+            continue
+
+        if base_is_instant:
+            best_sub, best_p = overlapping[0]
+            for sub, sp in overlapping[1:]:
+                if sub.timestamp > best_sub.timestamp or (
+                    sub.timestamp == best_sub.timestamp and sp.end > best_p.end
+                ):
+                    best_sub, best_p = sub, sp
+            enriched = Event(
+                id=base.id,
+                timestamp=base.timestamp,
+                duration=base.duration,
+                data=dict(base.data),
+            )
+            for key in keys:
+                if key in best_sub.data:
+                    if conflict == "base_wins" and key in enriched.data:
+                        continue
+                    enriched.data[key] = deepcopy(best_sub.data[key])
+            result.append(enriched)
+            continue
+
+        pts = sorted(boundaries)
+        segs = []
+        for start, end in zip(pts, pts[1:]):
+            seg_p = Timeslot(start, end)
+            best_sub = None
+            best_p = None
+            for sub, sp in overlapping:
+                seg_ip = seg_p.intersection(sp)
+                if not seg_ip or seg_ip.duration == timedelta(0):
+                    continue
+                if (
+                    best_sub is None
+                    or sub.timestamp > best_sub.timestamp
+                    or (
+                        sub.timestamp == best_sub.timestamp
+                        and best_p is not None
+                        and sp.end > best_p.end
+                    )
+                ):
+                    best_sub, best_p = sub, sp
+            enriched = Event(
+                id=base.id,
+                timestamp=start,
+                duration=end - start,
+                data=dict(base.data),
+            )
+            if best_sub is not None:
+                for key in keys:
+                    if key in best_sub.data:
+                        if conflict == "base_wins" and key in enriched.data:
+                            continue
+                        enriched.data[key] = deepcopy(best_sub.data[key])
+            if (
+                segs
+                and segs[-1].timestamp + segs[-1].duration == enriched.timestamp
+                and segs[-1].data == enriched.data
+            ):
+                segs[-1].duration += enriched.duration
+            else:
+                segs.append(enriched)
+        result.extend(segs)
+    return result
+
+
+def test_merge_subwatcher_fields_matches_reference_randomized():
+    """Sweep-line implementation matches the brute-force specification across
+    unsorted bases, overlapping bases/subs, ties, zero/negative durations, and
+    both conflict policies."""
+    import random
+
+    rng = random.Random(2026)
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    ms = timedelta(milliseconds=1)
+
+    for trial in range(500):
+        n_base = rng.randint(0, 12)
+        n_sub = rng.randint(0, 15)
+        base = []
+        for i in range(n_base):
+            # Include normal, zero, and occasional negative durations
+            dur_ms = rng.choice([0, 0, -5, 1, 5, 10, 20, 40])
+            data = {"app": rng.choice(["vim", "firefox"])}
+            if rng.random() < 0.3:
+                data["file"] = f"base_{i}"
+            base.append(
+                Event(
+                    id=i,
+                    timestamp=t0 + rng.randint(0, 60) * ms,
+                    duration=dur_ms * ms,
+                    data=data,
+                )
+            )
+        sub = []
+        for j in range(n_sub):
+            dur_ms = rng.choice([0, -5, 1, 5, 10, 15, 30])
+            data = {}
+            if rng.random() < 0.8:
+                data["project"] = rng.choice(["p1", "p2", "p3"])
+            if rng.random() < 0.6:
+                data["file"] = f"sub_{j}"
+            if rng.random() < 0.2:
+                data["nested"] = [j]
+            sub.append(
+                Event(
+                    id=100 + j,
+                    timestamp=t0 + rng.randint(0, 60) * ms,
+                    duration=dur_ms * ms,
+                    data=data,
+                )
+            )
+
+        conflict = "base_wins" if trial % 2 == 0 else "sub_wins"
+        keys = ["project", "file", "nested"]
+        expected = _reference_merge_subwatcher_fields(base, sub, keys, conflict)
+        actual = merge_subwatcher_fields(base, sub, keys, conflict)
+
+        assert len(actual) == len(expected), f"trial {trial}"
+        for a, e in zip(actual, expected):
+            assert a.id == e.id
+            assert a.timestamp == e.timestamp
+            assert a.duration == e.duration
+            assert a.data == e.data
+
+
+def test_merge_subwatcher_fields_preserves_unsorted_base_order():
+    """Base events in descending or arbitrary order keep their input order."""
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    td10s = timedelta(seconds=10)
+    base = [
+        Event(id=2, timestamp=t0 + 2 * td10s, duration=td10s, data={"app": "later"}),
+        Event(id=1, timestamp=t0, duration=td10s, data={"app": "earlier"}),
+    ]
+    sub = [
+        Event(timestamp=t0, duration=td10s, data={"project": "p1"}),
+        Event(timestamp=t0 + 2 * td10s, duration=td10s, data={"project": "p2"}),
+    ]
+    res = merge_subwatcher_fields(base, sub, ["project"])
+    assert [(e.id, e.data) for e in res] == [
+        (2, {"app": "later", "project": "p2"}),
+        (1, {"app": "earlier", "project": "p1"}),
+    ]

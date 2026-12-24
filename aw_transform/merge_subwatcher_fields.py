@@ -1,21 +1,26 @@
+import heapq
 import logging
 from copy import deepcopy
-from datetime import timedelta
-from typing import List, Optional, Tuple
+from datetime import datetime, timedelta
+from typing import List, Tuple
 
 from aw_core.models import Event
-from timeslot import Timeslot
-
-from .filter_period_intersect import _get_event_period
 
 logger = logging.getLogger(__name__)
+
+_IMMUTABLE_TYPES = frozenset((str, int, float, bool, bytes, type(None)))
+_ZERO = timedelta(0)
+
+# (start, end, sub_index, event) — sub_index preserves sub_sorted tie-breaking
+_SubSpan = Tuple[datetime, datetime, int, Event]
 
 
 def _copy_event(event: Event) -> Event:
     """Copy an event one level deep: new Event and new ``data`` dict.
 
     Only top-level ``data`` keys are assigned below, so nested values can be
-    shared; values injected from subwatcher events are still deep-copied.
+    shared; mutable values injected from subwatcher events are still
+    deep-copied.
     """
     return Event(
         id=event.id,
@@ -25,23 +30,36 @@ def _copy_event(event: Event) -> Event:
     )
 
 
-def _latest_overlapping_sub(
-    overlapping: List[Tuple[Event, Timeslot]],
-) -> Tuple[Event, Timeslot]:
+def _pick_best_sub(spans: List[_SubSpan]) -> Event:
     """Pick the sub that should win on a shared slice.
 
     Later subwatcher events supersede older overlapping pulses; ties on
-    timestamp are broken by the later end (longer coverage wins), matching
-    the segment loop's selection logic.
+    timestamp are broken by the later end (longer coverage wins), and ties on
+    both keep the earlier event in input order.
     """
-    best_sub, best_period = overlapping[0]
-    for sub, sub_period in overlapping[1:]:
-        if sub.timestamp > best_sub.timestamp or (
-            sub.timestamp == best_sub.timestamp and sub_period.end > best_period.end
+    best_start, best_end, best_idx, best_sub = spans[0]
+    for start, end, idx, sub in spans[1:]:
+        if start > best_start or (
+            start == best_start
+            and (end > best_end or (end == best_end and idx < best_idx))
         ):
-            best_sub = sub
-            best_period = sub_period
-    return best_sub, best_period
+            best_start, best_end, best_idx, best_sub = start, end, idx, sub
+    return best_sub
+
+
+def _inject_keys(
+    target_data: dict,
+    sub_data: dict,
+    keys: List[str],
+    conflict: str,
+) -> None:
+    base_wins = conflict == "base_wins"
+    for key in keys:
+        if key in sub_data:
+            if base_wins and key in target_data:
+                continue
+            val = sub_data[key]
+            target_data[key] = val if type(val) in _IMMUTABLE_TYPES else deepcopy(val)
 
 
 def merge_subwatcher_fields(
@@ -103,103 +121,132 @@ def merge_subwatcher_fields(
         raise ValueError(
             f"conflict must be 'base_wins' or 'sub_wins', got {conflict!r}"
         )
+    if not base_events:
+        return []
     if not subwatcher_events or not keys:
         return [_copy_event(e) for e in base_events]
 
-    # Build a sorted copy so we can do a linear scan
-    sub_sorted = sorted(subwatcher_events, key=lambda e: e.timestamp)
+    # Only positive-duration subwatcher events can cover an instant or a
+    # positive-duration slice of a base event. Sort once by start time;
+    # Timsort stability plus original index keeps deterministic tie-breaking.
+    subs: List[_SubSpan] = [
+        (sub.timestamp, sub.timestamp + sub.duration, idx, sub)
+        for idx, sub in enumerate(subwatcher_events)
+        if sub.duration > _ZERO
+    ]
+    if not subs:
+        return [_copy_event(e) for e in base_events]
+    subs.sort(key=lambda item: item[0])
+    n_subs = len(subs)
 
-    result: List[Event] = []
-    for base in base_events:
-        base_period = _get_event_period(base)
-        base_is_instant = base_period.duration == timedelta(0)
-        overlapping: List[Tuple[Event, Timeslot]] = []
-        boundaries = {base_period.start, base_period.end}
+    # Sweep base events in ascending start order so each subwatcher event
+    # enters and leaves the active set once, then emit segments in the original
+    # order of base_events.
+    n_base = len(base_events)
+    base_order = sorted(range(n_base), key=lambda i: base_events[i].timestamp)
+    segments_by_base: List[List[Event]] = [[] for _ in range(n_base)]
 
-        for sub in sub_sorted:
-            sub_period = _get_event_period(sub)
-            # Once sub starts after base ends we can stop
-            if sub_period.start >= base_period.end and not base_is_instant:
-                break
-            # Skip sub events that end before base starts
-            if sub_period.end <= base_period.start:
-                continue
-            ip = base_period.intersection(sub_period)
-            if not ip:
-                continue
-            if base_is_instant:
-                # An instantaneous base needs whichever sub covers that
-                # instant, even though the intersection itself is zero-length.
-                overlapping.append((sub, sub_period))
-            elif ip.duration > timedelta(0):
-                # Zero-duration intersections on a non-instant base mean a
-                # sub only touched a single boundary point (e.g. instantaneous
-                # sub event). That doesn't represent a slice where the sub was
-                # actually active, so it must not introduce a split or color
-                # any segment.
-                overlapping.append((sub, sub_period))
-                boundaries.add(ip.start)
-                boundaries.add(ip.end)
+    # Min-heap of (end, sub_idx, start, sub) for subs with start <= b0 < end
+    active: List[Tuple[datetime, int, datetime, Event]] = []
+    sub_i = 0
 
-        if not overlapping:
-            result.append(_copy_event(base))
+    for base_idx in base_order:
+        base = base_events[base_idx]
+        b0 = base.timestamp
+        b_dur = base.duration
+        if b_dur < _ZERO:
+            segments_by_base[base_idx] = [_copy_event(base)]
+            continue
+        b1 = b0 + b_dur
+
+        while sub_i < n_subs and subs[sub_i][0] <= b0:
+            s0, s1, s_idx, sub = subs[sub_i]
+            sub_i += 1
+            if s1 > b0:
+                heapq.heappush(active, (s1, s_idx, s0, sub))
+
+        while active and active[0][0] <= b0:
+            heapq.heappop(active)
+
+        if b_dur == _ZERO:
+            # A zero-duration base event has no slice for boundaries to split;
+            # preserve it enriched with the winning active sub covering b0.
+            if not active:
+                segments_by_base[base_idx] = [_copy_event(base)]
+            else:
+                best_sub = _pick_best_sub(
+                    [(s0, s1, s_idx, sub) for s1, s_idx, s0, sub in active]
+                )
+                enriched = _copy_event(base)
+                _inject_keys(enriched.data, best_sub.data, keys, conflict)
+                segments_by_base[base_idx] = [enriched]
             continue
 
-        # A zero-duration base event has no slice for boundaries to split,
-        # but it would otherwise be silently dropped by the segment loop
-        # below (boundary_points has a single element so the zip is empty).
-        # Preserve it as a single enriched event from whichever overlapping
-        # sub covers the instant, using the same "latest sub wins" rule.
-        if base_is_instant:
-            instant_best_sub, instant_best_period = _latest_overlapping_sub(overlapping)
+        has_future = sub_i < n_subs and subs[sub_i][0] < b1
+        if not active and not has_future:
+            segments_by_base[base_idx] = [_copy_event(base)]
+            continue
+
+        # Common fast path: one active sub covers the whole base event and no
+        # other sub starts inside it.
+        if not has_future and len(active) == 1 and active[0][0] >= b1:
             enriched = _copy_event(base)
-            for key in keys:
-                if key in instant_best_sub.data:
-                    if conflict == "base_wins" and key in enriched.data:
-                        continue
-                    enriched.data[key] = deepcopy(instant_best_sub.data[key])
-            result.append(enriched)
+            _inject_keys(enriched.data, active[0][3].data, keys, conflict)
+            segments_by_base[base_idx] = [enriched]
             continue
 
+        overlapping: List[_SubSpan] = [
+            (s0, s1, s_idx, sub) for s1, s_idx, s0, sub in active
+        ]
+        if len(overlapping) > 1:
+            overlapping.sort(key=lambda item: item[0])
+
+        j = sub_i
+        while j < n_subs and subs[j][0] < b1:
+            overlapping.append(subs[j])
+            j += 1
+
+        boundaries = {b0, b1}
+        for s0, s1, _, _ in overlapping:
+            if s0 > b0:
+                boundaries.add(s0)
+            if s1 < b1:
+                boundaries.add(s1)
         boundary_points = sorted(boundaries)
+
         base_segments: List[Event] = []
-        for start, end in zip(boundary_points, boundary_points[1:]):
-            segment_period = Timeslot(start, end)
-            best_sub: Optional[Event] = None
-            best_sub_period: Optional[Timeslot] = None
+        seg_active: List[_SubSpan] = []
+        ov_i = 0
+        n_ov = len(overlapping)
+        base_id = base.id
+        base_data = base.data
 
-            for sub, sub_period in overlapping:
-                seg_ip = segment_period.intersection(sub_period)
-                # Skip subs that only touch this segment at a single point;
-                # they don't actually cover any of its duration.
-                if not seg_ip or seg_ip.duration == timedelta(0):
-                    continue
+        for seg_idx in range(len(boundary_points) - 1):
+            start = boundary_points[seg_idx]
+            end = boundary_points[seg_idx + 1]
 
-                # Later subwatcher events should supersede older overlapping
-                # pulses on the shared slice instead of letting stale data linger.
-                if (
-                    best_sub is None
-                    or sub.timestamp > best_sub.timestamp
-                    or (
-                        sub.timestamp == best_sub.timestamp
-                        and best_sub_period is not None
-                        and sub_period.end > best_sub_period.end
-                    )
-                ):
-                    best_sub = sub
-                    best_sub_period = sub_period
+            if seg_active:
+                seg_active = [span for span in seg_active if span[1] >= end]
+            while ov_i < n_ov and overlapping[ov_i][0] <= start:
+                if overlapping[ov_i][1] >= end:
+                    seg_active.append(overlapping[ov_i])
+                ov_i += 1
 
-            enriched = _copy_event(base)
-            enriched.timestamp = start
-            enriched.duration = end - start
+            data = dict(base_data)
+            if seg_active:
+                best_sub = (
+                    seg_active[0][3]
+                    if len(seg_active) == 1
+                    else _pick_best_sub(seg_active)
+                )
+                _inject_keys(data, best_sub.data, keys, conflict)
 
-            if best_sub is not None:
-                for key in keys:
-                    if key in best_sub.data:
-                        if conflict == "base_wins" and key in enriched.data:
-                            continue
-                        enriched.data[key] = deepcopy(best_sub.data[key])
-
+            enriched = Event(
+                id=base_id,
+                timestamp=start,
+                duration=end - start,
+                data=data,
+            )
             if (
                 base_segments
                 and base_segments[-1].timestamp + base_segments[-1].duration
@@ -210,6 +257,9 @@ def merge_subwatcher_fields(
             else:
                 base_segments.append(enriched)
 
-        result.extend(base_segments)
+        segments_by_base[base_idx] = base_segments
 
+    result: List[Event] = []
+    for segs in segments_by_base:
+        result.extend(segs)
     return result
