@@ -1,6 +1,7 @@
+import heapq
 import logging
 from datetime import datetime, timedelta
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from aw_core.models import Event
 
@@ -18,7 +19,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
 
     Overlapping equal-data events merge. For overlapping differing-data events,
     final normalization gives the later event precedence so the result never
-    double-counts time. Zero-duration markers inside the preceding retained
+    double-counts time, and keeps what is left of the earlier one after it. Zero-duration markers inside the preceding retained
     event's half-open span (extended by overlapping equal-data events that merge
     into it) are skipped before the pairwise pass so they
     cannot block a short gap. Standalone and endpoint markers remain eligible to
@@ -26,6 +27,20 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
 
     See https://github.com/ActivityWatch/activitywatch/issues/124 for the data
     collection uncertainty that flooding is intended to handle.
+    """
+    flooded, split = _flood_pass(events, pulsetime)
+    if split:
+        # The rest of an outer event was never compared with its new neighbours,
+        # so there may be gaps left to fill. Nothing overlaps any more, so one
+        # more pass is enough.
+        flooded, _ = _flood_pass(flooded, pulsetime)
+    return flooded
+
+
+def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], bool]:
+    """Fill the gaps between neighbours, then resolve overlaps.
+
+    Also returns whether an event had to be split around a nested one.
     """
     # Originally written in aw-research: https://github.com/ActivityWatch/aw-analysis/blob/7da1f2cd8552f866f643501de633d74cdecab168/aw_analysis/flood.py
     # NOTE: This algorithm has a lot of smaller details that need to be
@@ -37,8 +52,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     # measurable share of the year-long Activity query
     # (ActivityWatch/activitywatch#1545).
     events = [
-        Event._from_trusted(e.id, e.timestamp, e.duration, dict(e.data))
-        for e in events
+        Event._from_trusted(e.id, e.timestamp, e.duration, dict(e.data)) for e in events
     ]
     # Sort by (timestamp, duration) so shorter same-timestamp events come first.
     # This matches aw-server-rust's sort_by_timestamp behavior and ensures
@@ -136,6 +150,10 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
                 e2.timestamp = midpoint
                 e2.duration = e2_end - midpoint
 
+    events = [e for e in events if e.duration > timedelta(0)]
+    if _has_nested_event(events):
+        return _split_around_nested(events), True
+
     # Pairwise flooding can mutate an event after its previous pair has already
     # been processed. Normalize the final stream so downstream consumers never
     # double-count overlapping time, and adjacent equal-data events are merged.
@@ -152,7 +170,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
         )
 
     normalized: List[Event] = []
-    for event in (e for e in events if e.duration > timedelta(0)):
+    for event in events:
         while normalized and _needs_merge(normalized[-1], event):
             previous = normalized[-1]
 
@@ -174,4 +192,84 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
         else:
             normalized.append(event)
 
-    return normalized
+    return normalized, False
+
+
+def _has_nested_event(events: List[Event]) -> bool:
+    """Whether an event with differing data ends before an earlier one does.
+
+    A difference below a millisecond doesn't count: timestamps are truncated to
+    milliseconds and durations are not, so filled gaps leave such overlaps.
+    """
+    tolerance = timedelta(milliseconds=1)
+    outer: Optional[Event] = None
+    outer_end: Optional[datetime] = None
+    for event in events:
+        end = event.timestamp + event.duration
+        if outer is None or outer_end is None or end >= outer_end:
+            outer, outer_end = event, end
+        elif outer_end - end >= tolerance and outer.data != event.data:
+            return True
+    return False
+
+
+def _split_around_nested(events: List[Event]) -> List[Event]:
+    """Resolve overlaps so that an outer event resumes after a nested one.
+
+    At each point in time, the last event in the list that covers it wins.
+    Touching pieces with equal data are joined.
+    """
+    spans = sorted(
+        ((e.timestamp, e.timestamp + e.duration, i) for i, e in enumerate(events)),
+        key=lambda span: (span[0], span[2]),
+    )
+    boundaries = sorted({t for start, end, _ in spans for t in (start, end)})
+
+    # (start, end, index of the event that wins)
+    pieces: List[Tuple[datetime, datetime, int]] = []
+    # Started events, the last in the list on top. One that has ended is removed
+    # when it comes to the top.
+    active: List[Tuple[int, datetime]] = []
+    upcoming = 0
+    for start, end in zip(boundaries, boundaries[1:]):
+        while upcoming < len(spans) and spans[upcoming][0] <= start:
+            _, event_end, i = spans[upcoming]
+            heapq.heappush(active, (-i, event_end))
+            upcoming += 1
+        while active and active[0][1] <= start:
+            heapq.heappop(active)
+        if not active:
+            continue
+        winner = -active[0][0]
+        if pieces and pieces[-1][1] == start:
+            last_start, _, last = pieces[-1]
+            if last == winner or events[last].data == events[winner].data:
+                pieces[-1] = (last_start, end, last)
+                continue
+        pieces.append((start, end, winner))
+
+    # Event truncates timestamps to milliseconds, but not durations. Truncate a
+    # boundary that two pieces share for both, so that they still touch.
+    result: List[Event] = []
+    for n, (start, end, i) in enumerate(pieces):
+        start = _truncate_ms(start)
+        if n + 1 < len(pieces) and pieces[n + 1][0] == end:
+            end = _truncate_ms(end)
+        if end <= start:
+            continue
+        event = events[i]
+        if (
+            result
+            and result[-1].timestamp + result[-1].duration == start
+            and result[-1].data == event.data
+        ):
+            result[-1].duration = end - result[-1].timestamp
+        else:
+            result.append(
+                Event._from_trusted(event.id, start, end - start, dict(event.data))
+            )
+    return result
+
+
+def _truncate_ms(t: datetime) -> datetime:
+    return t.replace(microsecond=t.microsecond // 1000 * 1000)
