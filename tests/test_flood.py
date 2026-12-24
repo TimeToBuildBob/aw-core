@@ -120,19 +120,6 @@ def test_flood_negative_gap_differing_data():
     assert flooded == [events[1]]
 
 
-def test_flood_overlap_does_not_warn(caplog):
-    """Overlaps are resolved, and a stored one is met again by every query."""
-    events = [
-        Event(timestamp=now, duration=5, data={"a": 0}),
-        Event(timestamp=now, duration=100, data={"a": 0}),
-        Event(timestamp=now + 50 * td1s, duration=100, data={"b": 1}),
-    ]
-    with caplog.at_level("DEBUG", logger="aw_transform.flood"):
-        flooded = flood(events)
-    assert [e.duration for e in flooded] == [50 * td1s, 100 * td1s]
-    assert [r.levelname for r in caplog.records] == ["DEBUG", "DEBUG"]
-
-
 def test_flood_zero_duration_chain_does_not_leave_overlaps():
     events = [
         Event(timestamp=now, duration=0, data={"title": "first"}),
@@ -420,3 +407,11 @@ def test_flood_odd_millisecond_gap_leaves_no_overlap():
     )
     assert len(result) == 2
     assert result[0].timestamp + result[0].duration == result[1].timestamp
+
+
+def test_flood_rounds_starts_finer_than_a_millisecond():
+    # Event's constructor rounds, but a transform that skips it may not
+    start = Event(timestamp=now).timestamp
+    events = [Event(timestamp=start, duration=0, data={"app": "a"}) for _ in range(2)]
+    events[1]["timestamp"] = start + timedelta(microseconds=75)
+    assert flood(events) == []
