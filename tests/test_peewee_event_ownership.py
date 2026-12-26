@@ -100,7 +100,9 @@ def test_nonexistent_explicit_id_is_stored(storage, batch, event_id):
 
 
 @pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("event_id", ["abc", "", "1.5", 1.5, 2.0, True, False])
+@pytest.mark.parametrize(
+    "event_id", ["abc", "", "1.5", 1.5, float("inf"), float("nan"), True, False]
+)
 def test_noninteger_explicit_id_is_a_noop(storage, batch, event_id):
     invalid = event("invalid", event_id)
     if batch:
@@ -111,12 +113,12 @@ def test_noninteger_explicit_id_is_a_noop(storage, batch, event_id):
         result = storage.insert_one("source", invalid)
         assert result is invalid
         assert storage.get_eventcount("source") == 0
-    assert invalid.id == event_id
+    assert invalid.id is event_id
     assert storage.get_eventcount("destination") == 0
 
 
 @pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("event_id", [1.5, 1.0, True])
+@pytest.mark.parametrize("event_id", [1.5, True])
 def test_noninteger_id_does_not_touch_the_row_it_rounds_to(storage, batch, event_id):
     original = storage.insert_one("source", event("original"))
     assert original.id == 1
@@ -132,9 +134,10 @@ def test_noninteger_id_does_not_touch_the_row_it_rounds_to(storage, batch, event
 
 
 @pytest.mark.parametrize("batch", [False, True])
-def test_numeric_string_id_is_returned_as_int_on_insert_and_update(storage, batch):
+@pytest.mark.parametrize("event_id", ["123456", 123456.0])
+def test_id_is_returned_as_int_on_insert_and_update(storage, batch, event_id):
     for label in ("first", "second"):
-        posted = event(label, "123456")
+        posted = event(label, event_id)
         if batch:
             storage.insert_many("source", [posted])
         else:
@@ -144,7 +147,7 @@ def test_numeric_string_id_is_returned_as_int_on_insert_and_update(storage, batc
     assert storage.get_eventcount("source") == 1
     assert storage.get_event("source", 123456).data == {"label": "second"}
     with pytest.raises(ValueError, match="another bucket"):
-        storage.insert_one("destination", event("foreign", "123456"))
+        storage.insert_one("destination", event("foreign", event_id))
 
 
 def test_deleted_event_can_be_stored_again(storage):

@@ -204,15 +204,20 @@ def _event_row_id(event_id: Any) -> Optional[int]:
     """The row id that an event id refers to, or None if it cannot be one.
 
     Peewee converts ids with int(), which turns 1.5 and True into row 1. Only
-    integers and strings holding an integer refer to a row.
+    whole numbers and strings holding an integer refer to a row.
     """
     if isinstance(event_id, str):
         try:
             return int(event_id)
         except ValueError:
             return None
-    if isinstance(event_id, int) and not isinstance(event_id, bool):
+    if isinstance(event_id, bool):
+        return None
+    if isinstance(event_id, int):
         return event_id
+    # Some JSON serializers write whole numbers as 2.0.
+    if isinstance(event_id, float) and event_id.is_integer():
+        return int(event_id)
     return None
 
 
