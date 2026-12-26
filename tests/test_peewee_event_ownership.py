@@ -90,7 +90,8 @@ def test_nonexistent_explicit_id_is_stored(storage, batch, event_id):
     else:
         assert storage.insert_one("source", missing) is missing
         assert storage.get_eventcount("source") == 1
-    assert str(missing.id) == "123456"
+    assert missing.id == 123456
+    assert type(missing.id) is int
     assert storage.get_event("source", 123456).data == {"label": "missing"}
     assert storage.get_eventcount("destination") == 0
     # Later events still get an id of their own.
@@ -99,8 +100,8 @@ def test_nonexistent_explicit_id_is_stored(storage, batch, event_id):
 
 
 @pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("event_id", ["abc", "", "1.5"])
-def test_nonnumeric_explicit_id_remains_a_noop(storage, batch, event_id):
+@pytest.mark.parametrize("event_id", ["abc", "", "1.5", 1.5, 2.0, True, False])
+def test_noninteger_explicit_id_is_a_noop(storage, batch, event_id):
     invalid = event("invalid", event_id)
     if batch:
         storage.insert_many("source", [invalid, event("new")])
@@ -112,6 +113,38 @@ def test_nonnumeric_explicit_id_remains_a_noop(storage, batch, event_id):
         assert storage.get_eventcount("source") == 0
     assert invalid.id == event_id
     assert storage.get_eventcount("destination") == 0
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("event_id", [1.5, 1.0, True])
+def test_noninteger_id_does_not_touch_the_row_it_rounds_to(storage, batch, event_id):
+    original = storage.insert_one("source", event("original"))
+    assert original.id == 1
+    before = snapshot(storage)
+    # Neither an update in the same bucket nor an ownership error in another.
+    for bucket in ("source", "destination"):
+        invalid = event("invalid", event_id)
+        if batch:
+            storage.insert_many(bucket, [invalid])
+        else:
+            storage.insert_one(bucket, invalid)
+    assert snapshot(storage) == before
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_numeric_string_id_is_returned_as_int_on_insert_and_update(storage, batch):
+    for label in ("first", "second"):
+        posted = event(label, "123456")
+        if batch:
+            storage.insert_many("source", [posted])
+        else:
+            storage.insert_one("source", posted)
+        assert posted.id == 123456
+        assert type(posted.id) is int
+    assert storage.get_eventcount("source") == 1
+    assert storage.get_event("source", 123456).data == {"label": "second"}
+    with pytest.raises(ValueError, match="another bucket"):
+        storage.insert_one("destination", event("foreign", "123456"))
 
 
 def test_deleted_event_can_be_stored_again(storage):
