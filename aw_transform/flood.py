@@ -19,27 +19,14 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
 
     Overlapping equal-data events merge. For overlapping differing-data events,
     final normalization gives the later event precedence so the result never
-    double-counts time, and keeps what is left of the earlier one after it.
+    double-counts time, and keeps what is left of the earlier one after it. Time
+    that any event covers is never treated as a gap.
     Zero-duration markers inside an earlier event's half-open span are skipped
     before the pairwise pass so they cannot take its time or block a short gap.
     Standalone and endpoint markers remain eligible to bridge nearby events.
 
     See https://github.com/ActivityWatch/activitywatch/issues/124 for the data
     collection uncertainty that flooding is intended to handle.
-    """
-    flooded, split = _flood_pass(events, pulsetime)
-    if split:
-        # The rest of an outer event was never compared with its new neighbours,
-        # so there may be gaps left to fill. Nothing overlaps any more, so one
-        # more pass is enough.
-        flooded, _ = _flood_pass(flooded, pulsetime)
-    return flooded
-
-
-def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], bool]:
-    """Fill the gaps between neighbours, then resolve overlaps.
-
-    Also returns whether an event had to be split around a nested one.
     """
     # Originally written in aw-research: https://github.com/ActivityWatch/aw-analysis/blob/7da1f2cd8552f866f643501de633d74cdecab168/aw_analysis/flood.py
     # NOTE: This algorithm has a lot of smaller details that need to be
@@ -60,7 +47,12 @@ def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], boo
     # Skip zero markers inside time that an earlier event covers. An outer event
     # comes back once a nested one has ended, so its whole span counts.
     # Standalone and endpoint markers can bridge short gaps.
+    #
+    # Events that overlap directly or through others form a cluster. Split outer
+    # events around nested ones here, before any gap is filled: time that an outer
+    # event covers is not a gap, even if it lies between two nested events.
     visible_events: List[Event] = []
+    cluster: List[Event] = []
     covered_until: Optional[datetime] = None
     for event in events:
         # Negative durations are invalid (they can still be inserted, since
@@ -73,9 +65,13 @@ def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], boo
         if covered_until is not None:
             if event.duration == timedelta(0) and event.timestamp < covered_until:
                 continue
+            if event.timestamp >= covered_until:
+                visible_events.extend(_resolve_nested(cluster))
+                cluster = []
             event_end = max(covered_until, event_end)
         covered_until = event_end
-        visible_events.append(event)
+        cluster.append(event)
+    visible_events.extend(_resolve_nested(cluster))
     events = visible_events
 
     # If negative gaps are smaller than this, prune them to become zero
@@ -129,10 +125,6 @@ def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], boo
                 e2.timestamp = midpoint
                 e2.duration = e2_end - midpoint
 
-    events = [e for e in events if e.duration > timedelta(0)]
-    if _has_nested_event(events):
-        return _split_around_nested(events), True
-
     # Pairwise flooding can mutate an event after its previous pair has already
     # been processed. Normalize the final stream so downstream consumers never
     # double-count overlapping time, and adjacent equal-data events are merged.
@@ -149,7 +141,7 @@ def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], boo
         )
 
     normalized: List[Event] = []
-    for event in events:
+    for event in (e for e in events if e.duration > timedelta(0)):
         while normalized and _needs_merge(normalized[-1], event):
             previous = normalized[-1]
 
@@ -171,14 +163,21 @@ def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], boo
         else:
             normalized.append(event)
 
-    return normalized, False
+    return normalized
+
+
+def _resolve_nested(cluster: List[Event]) -> List[Event]:
+    """Split the outer events of a cluster, if it has any."""
+    if len(cluster) > 1 and _has_nested_event(cluster):
+        return _split_around_nested(cluster)
+    return cluster
 
 
 def _has_nested_event(events: List[Event]) -> bool:
     """Whether an event with differing data ends before an earlier one does.
 
     A difference below a millisecond doesn't count: timestamps are truncated to
-    milliseconds and durations are not, so filled gaps leave such overlaps.
+    milliseconds and durations are not, so that much can be rounding.
     """
     tolerance = timedelta(milliseconds=1)
     outer: Optional[Event] = None
