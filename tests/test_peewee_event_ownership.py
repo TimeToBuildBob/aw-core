@@ -3,6 +3,7 @@
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -134,7 +135,7 @@ def test_noninteger_id_does_not_touch_the_row_it_rounds_to(storage, batch, event
 
 
 @pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("event_id", ["123456", 123456.0])
+@pytest.mark.parametrize("event_id", ["123456", 123456.0, Decimal(123456)])
 def test_id_is_returned_as_int_on_insert_and_update(storage, batch, event_id):
     for label in ("first", "second"):
         posted = event(label, event_id)

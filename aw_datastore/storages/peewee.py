@@ -206,19 +206,15 @@ def _event_row_id(event_id: Any) -> Optional[int]:
     Peewee converts ids with int(), which turns 1.5 and True into row 1. Only
     whole numbers and strings holding an integer refer to a row.
     """
-    if isinstance(event_id, str):
-        try:
-            return int(event_id)
-        except ValueError:
-            return None
     if isinstance(event_id, bool):
         return None
-    if isinstance(event_id, int):
-        return event_id
-    # Some JSON serializers write whole numbers as 2.0.
-    if isinstance(event_id, float) and event_id.is_integer():
-        return int(event_id)
-    return None
+    try:
+        row_id = int(event_id)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not isinstance(event_id, str) and row_id != event_id:
+        return None
+    return row_id
 
 
 class PeeweeStorage(AbstractStorage):
